@@ -233,9 +233,18 @@ pub fn fence_title() -> Option<Fence> {
     tracing::info!(
         pieces = pieces.len(),
         mb = bytes >> 20,
-        "the title's window held while DLSS starts, so that CUDA reserves its 52 GB above it (VICTORY_FENCE_DLSS_START=0: not)"
+        "the title's window held, so that CUDA reserves its own room (36 and 16 GB on NVIDIA's drivers of 2026-11) above it (VICTORY_FENCE_DLSS_START=0: not)"
     );
     Some(Fence { pieces, _held: held })
+}
+
+/// The bytes free in [`TITLE`].
+pub fn title_free() -> usize {
+    let (lowest, highest) = TITLE;
+    regions(lowest, highest)
+        .filter(|r| r.2)
+        .map(|(start, len, _)| start.saturating_add(len).min(highest + 1).saturating_sub(start.max(lowest)))
+        .sum()
 }
 
 impl Drop for Fence {
@@ -245,12 +254,7 @@ impl Drop for Fence {
             unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
         }
         FENCED_BY.store(0, Relaxed);
-        let (lowest, highest) = TITLE;
-        let free: usize = regions(lowest, highest)
-            .filter(|r| r.2)
-            .map(|(start, len, _)| start.saturating_add(len).min(highest + 1).saturating_sub(start.max(lowest)))
-            .sum();
-        tracing::info!(free_mb = free >> 20, "the title's window given back after DLSS started");
+        tracing::info!(free_mb = title_free() >> 20, "the title's window given back");
     }
 }
 
