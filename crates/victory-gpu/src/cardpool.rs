@@ -565,11 +565,18 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
     };
     // The range held whole before the heap is made ([`hold_a_range`]); on by
     // default, VICTORY_CARD_POOLS_HELD=0: each try hopes for room behind, as
-    // before. Off after a heap was mapped outside the range held for it: the
-    // driver does not place it so, and the tries go on as before.
-    let mut placing = std::env::var_os("VICTORY_CARD_POOLS_HELD").is_none_or(|v| v != "0");
+    // before. Off under Wine (=1: on): host mappings it does not track show
+    // as free there, as for VICTORY_XMEM_OWN_SEARCH. Off after a heap was
+    // mapped outside the range held for it, or no range could be held: the
+    // tries go on as before.
+    let mut placing = match std::env::var("VICTORY_CARD_POOLS_HELD").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => !crate::window::on_wine(),
+    };
     for attempt in 1..=TRIES {
         let held = if placing { hold_a_range(lead, front, back) } else { None };
+        placing &= held.is_some();
         // The PC part's room: an address reservation of ours, from the bottom
         // up as the heap's range will be, so that range lies right behind it.
         // Let go just before `xmem` reserves it for the title.
@@ -590,10 +597,10 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
             None => 0,
         };
         let was_held = held.is_some();
-        let hole = held.as_ref().map_or(0, |held| held.hole);
+        let (hole, decoy_at) = held.as_ref().map_or((0, 0), |held| (held.hole, held.decoy));
         let made = front_heap(device, front);
         // The gaps below were held only while the heap took its range.
-        let behind_hold = held.map_or(0, |held| {
+        let mut behind_hold = held.map_or(0, |held| {
             held.fillers.into_iter().for_each(release);
             held.behind
         });
@@ -628,8 +635,14 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
         }
         let room_before = lead == 0 || hold == at - lead;
         // (Nothing behind: the card part runs to the reservation's end. Held:
-        // the hold lies right behind the heap.)
-        let room_behind = back == 0 || (behind_hold != 0 && behind_hold == at + front) || (behind_hold == 0 && free(at + front, back));
+        // the hold lies right behind the heap; a heap mapped elsewhere may
+        // still have room behind it, as before.)
+        let behind_held = behind_hold != 0 && behind_hold == at + front;
+        if !behind_held {
+            release(behind_hold);
+            behind_hold = 0;
+        }
+        let room_behind = back == 0 || behind_held || free(at + front, back);
         tracing::info!(
             attempt,
             held = was_held,
@@ -648,7 +661,7 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
                     attempt,
                     hole = format_args!("{hole:#x}"),
                     there = %occupants(hole, front),
-                    below = %occupants(hole - lead - decoy(front), decoy(front)),
+                    below = %occupants(decoy_at, decoy(front)),
                     "card pools: a held try failed; the range left for the heap and the free range below the reservation"
                 );
             }
@@ -678,14 +691,19 @@ pub fn reserve(size: u64) -> Option<(u64, u64, u64)> {
             holds.into_iter().for_each(release);
             return Some((at - lead, lead, front));
         }
-        if was_held {
-            // The heap was not mapped into the range held for it.
-            tracing::warn!(attempt, at = format_args!("{at:#x}"), "card pools: the heap was not mapped in the range held for it; the next tries as before");
-            placing = false;
-        }
         // Taken behind: held so the next heap's range lies further on.
         fillers.push((heap, buffer));
-        holds.push(hold);
+        if was_held {
+            // The heap was not mapped into the range held for it. Its hold
+            // before let go too: kept, the next try's hold would lie in the
+            // free range below it and its heap in the range left for this
+            // one, a try lost.
+            tracing::warn!(attempt, at = format_args!("{at:#x}"), "card pools: the heap was not mapped in the range held for it; the next tries as before");
+            placing = false;
+            release(hold);
+        } else {
+            holds.push(hold);
+        }
         release(behind_hold);
     }
     holds.into_iter().for_each(release);
@@ -722,7 +740,8 @@ const MOST_FILLERS: usize = 256;
 /// that free range.
 fn placement(free: &[(u64, u64)], lead: u64, front: u64, back: u64, top: u64) -> Option<(u64, Vec<(u64, u64)>)> {
     let decoy = decoy(front);
-    let total = decoy + lead + front + back;
+    let separator = separator(lead);
+    let total = decoy + separator + lead + front + back;
     let mut fillers = Vec::new();
     for &(start, end) in free {
         let start = start.next_multiple_of(GRANULE);
@@ -731,7 +750,11 @@ fn placement(free: &[(u64, u64)], lead: u64, front: u64, back: u64, top: u64) ->
             continue;
         }
         if end - start >= total {
-            return Some((start + decoy, fillers));
+            if separator > 0 {
+                // (Held while the heap is made, as the gaps are.)
+                fillers.push((start + decoy, start + decoy + separator));
+            }
+            return Some((start + decoy + separator, fillers));
         }
         if end - start >= front {
             if fillers.len() == MOST_FILLERS {
@@ -747,6 +770,13 @@ fn placement(free: &[(u64, u64)], lead: u64, front: u64, back: u64, top: u64) ->
 /// small for the heap.
 fn decoy(front: u64) -> u64 {
     front.saturating_sub(GRANULE) / GRANULE * GRANULE
+}
+
+/// What is held between the free range below the reservation and the heap's
+/// range when there is no part before ([`placement`]): without it they are one
+/// free range, and the heap lies at its start.
+fn separator(lead: u64) -> u64 {
+    if lead == 0 { GRANULE } else { 0 }
 }
 
 /// The free ranges of the address space below `top` (start, end), lowest
@@ -796,6 +826,8 @@ fn hold_at(at: u64, len: u64) -> u64 {
 struct Held {
     /// Where the heap's range is left free.
     hole: u64,
+    /// Where the free range below the reservation begins.
+    decoy: u64,
     before: u64,
     behind: u64,
     fillers: Vec<u64>,
@@ -803,7 +835,7 @@ struct Held {
 
 /// Holds the range for [`reserve`]'s heap ([`placement`]); a range taken by
 /// another thread while held is looked for again, a few times. `None`: not
-/// held (said), the try made as before.
+/// held (said), the tries made as before.
 fn hold_a_range(lead: u64, front: u64, back: u64) -> Option<Held> {
     let release = |hold: u64| {
         if hold != 0 {
@@ -813,10 +845,10 @@ fn hold_a_range(lead: u64, front: u64, back: u64) -> Option<Held> {
     };
     for _ in 0..4 {
         let Some((start, gaps)) = placement(&free_ranges(TOP), lead, front, back, TOP) else {
-            tracing::warn!("card pools: no free range to hold for the title's reservation; this try as before");
+            tracing::warn!("card pools: no free range to hold for the title's reservation; the tries as before");
             return None;
         };
-        let mut held = Held { hole: start + lead, before: 0, behind: 0, fillers: Vec::new() };
+        let mut held = Held { hole: start + lead, decoy: start - separator(lead) - decoy(front), before: 0, behind: 0, fillers: Vec::new() };
         let mut whole = true;
         if lead > 0 {
             held.before = hold_at(start, lead);
@@ -842,7 +874,7 @@ fn hold_a_range(lead: u64, front: u64, back: u64) -> Option<Held> {
         release(held.behind);
         held.fillers.into_iter().for_each(release);
     }
-    tracing::warn!("card pools: the range for the title's reservation was taken while held, 4 times; this try as before");
+    tracing::warn!("card pools: the range for the title's reservation was taken while held, 4 times; the tries as before");
     None
 }
 
@@ -1709,7 +1741,7 @@ mod mapping_tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{GRANULE, decoy, placement};
+    use super::{GRANULE, decoy, placement, separator};
 
     const MIB: u64 = 1 << 20;
     const LEAD: u64 = 38 * MIB;
@@ -1728,6 +1760,23 @@ mod placement_tests {
         let free = [(0x5000_0000, 0x5000_0000 + LEAD + FRONT + BACK), (0x9000_0000, 0x9000_0000 + DECOY + LEAD + FRONT + BACK)];
         let (start, _) = placement(&free, LEAD, FRONT, BACK, TOP).unwrap();
         assert_eq!(start, 0x9000_0000 + DECOY);
+    }
+
+    #[test]
+    fn with_no_part_before_a_granule_is_held_between_the_free_range_below_and_the_heaps() {
+        assert_eq!(separator(0), GRANULE);
+        assert_eq!(separator(LEAD), 0);
+        let free = [(0x5000_0000, 0x5000_0000 + 400 * MIB)];
+        let (start, fillers) = placement(&free, 0, FRONT, BACK, TOP).unwrap();
+        // the free range below, then the granule held, then the heap's range
+        assert_eq!(start, 0x5000_0000 + DECOY + GRANULE);
+        assert_eq!(fillers, vec![(0x5000_0000 + DECOY, 0x5000_0000 + DECOY + GRANULE)]);
+        // the free range below stays too small for the heap
+        assert!(start - GRANULE - 0x5000_0000 < FRONT);
+        // with a part before, nothing between: its hold parts them
+        let (start, fillers) = placement(&free, LEAD, FRONT, BACK, TOP).unwrap();
+        assert_eq!(start, 0x5000_0000 + DECOY);
+        assert!(fillers.is_empty());
     }
 
     #[test]
@@ -1767,7 +1816,7 @@ mod placement_tests {
         assert!(placement(&free, LEAD, FRONT, BACK, TOP).is_none());
         // with no part before or behind, the heap's own range
         let (start, fillers) = placement(&gaps, 0, FRONT, 0, TOP).unwrap();
-        assert_eq!(start, 0x1_0000_0000 + DECOY);
-        assert!(fillers.is_empty());
+        assert_eq!(start, 0x1_0000_0000 + DECOY + GRANULE);
+        assert_eq!(fillers, vec![(0x1_0000_0000 + DECOY, 0x1_0000_0000 + DECOY + GRANULE)]);
     }
 }
