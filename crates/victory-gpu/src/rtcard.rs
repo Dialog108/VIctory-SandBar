@@ -1,5 +1,5 @@
-//! Hardware RT's inputs from the card's copy (`VICTORY_HWRT_CARD_INPUTS=1`;
-//! off by default).
+//! Hardware RT's inputs from the card's copy (`VICTORY_HWRT_CARD_INPUTS`;
+//! on by default with `VICTORY_HW_RT=1`, `=0`: off).
 //!
 //! Before each BLAS or TLAS build `crate::hwrt` refreshes its inputs (vertex,
 //! index, transform and instance ranges) like any draw: at submission the
@@ -48,10 +48,14 @@ const WROTE_FRAMES: u64 = 1;
 /// refresh is done at submission, which may come a frame after the record).
 const KEEP_FRAMES: u64 = 2;
 
-/// `VICTORY_HWRT_CARD_INPUTS=1`: RT inputs a shader wrote are not refreshed
-/// from title memory.
+/// `VICTORY_HWRT_CARD_INPUTS`: RT inputs a shader wrote are not refreshed
+/// from title memory. On by default with hardware RT (`VICTORY_HW_RT=1`;
+/// `=0`: off), off without.
 pub(crate) fn on() -> bool {
-    crate::asked_for!("VICTORY_HWRT_CARD_INPUTS")
+    if std::env::var_os("VICTORY_HWRT_CARD_INPUTS").is_some() {
+        return crate::asked_for!("VICTORY_HWRT_CARD_INPUTS");
+    }
+    crate::hwrt::requested()
 }
 
 /// `VICTORY_HWRT_CARD_INPUTS_STATS=1` (diagnostics builds): the counts.
@@ -66,15 +70,23 @@ pub(crate) fn stats() -> bool {
     }
 }
 
-/// `VICTORY_CARD_INPUTS_ALL=1` (off by default; trial): every range a shader
+/// `VICTORY_CARD_INPUTS_ALL` (on with hardware RT, see below): every range a shader
 /// of another list wrote in this frame or the last is kept from refreshes as
 /// RT inputs are, in copies in the card's memory only (their CPU side tells
 /// the dwords the CPU rewrote since, which are still taken). With
 /// `VICTORY_HWRT_CARD_INPUTS_STATS` (switch off) ~20 MB a frame of refreshes
 /// went over such ranges with title memory unchanged (city save, RT on,
 /// VICTORY_WC_NO_BACK, 2026-12-03).
+///
+/// On by default with hardware RT (`VICTORY_HW_RT=1`; `=0`: off): with it on
+/// the city save's RT went wrong over a few seconds and came back with
+/// `VICTORY_HWRT_CARD_INPUTS` alone, and was clean with both, spinning
+/// (RTX 3080, 2026-12-03); copies a frame 44 -> 15 MB, fps level.
 pub(crate) fn all() -> bool {
-    crate::asked_for!("VICTORY_CARD_INPUTS_ALL")
+    if std::env::var_os("VICTORY_CARD_INPUTS_ALL").is_some() {
+        return crate::asked_for!("VICTORY_CARD_INPUTS_ALL");
+    }
+    crate::hwrt::requested()
 }
 
 /// Whether shader writes and RT inputs are noted at all.
