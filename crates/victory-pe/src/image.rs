@@ -632,7 +632,7 @@ mod tests {
         }
         // The helper truncates the file at 0x400, so paste `body` in
         // afterwards: headers from the helper, the body past the headers.
-        let mut data = synthetic_image(&vec![0u8; 8]);
+        let mut data = synthetic_image(&[0u8; 8]);
         data.resize(0x200 + 0x2300, 0);
         data[0x200..0x200 + 0x2300].copy_from_slice(&body);
         // Widen the section (the helper's sizes are 0x200) to cover it.
