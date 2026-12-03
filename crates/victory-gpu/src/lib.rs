@@ -215,6 +215,8 @@ mod memory;
 #[cfg(windows)]
 mod pairmiss;
 #[cfg(windows)]
+mod rtcard;
+#[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 mod tiles;
