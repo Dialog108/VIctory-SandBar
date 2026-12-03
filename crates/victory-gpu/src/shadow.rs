@@ -7792,11 +7792,18 @@ impl Shadow {
         }
         let (lo, hi) = runs.iter().fold((usize::MAX, 0), |(a, b), r| (a.min(r.0), b.max(r.1)));
         let stats = crate::rtcard::stats();
-        let (rt, other) = self.rtcard.at_refresh(lo, hi, stats);
+        let keep_all = crate::rtcard::all() && self.card.is_some();
+        let (mut rt, mut other) = self.rtcard.at_refresh(lo, hi, stats || keep_all);
         if rt.is_empty() && other.is_empty() {
             return runs;
         }
-        let keep = crate::rtcard::on();
+        if keep_all {
+            // Every shader-written range is kept as RT inputs are (`other` lies
+            // outside `rt`: the union stays disjoint once sorted).
+            rt.append(&mut other);
+            rt.sort_unstable_by_key(|r| r.0);
+        }
+        let keep = crate::rtcard::on() || keep_all;
         let mut out = Vec::with_capacity(runs.len() + rt.len());
         let mut gaps = Vec::new();
         for (a, b, known) in runs {

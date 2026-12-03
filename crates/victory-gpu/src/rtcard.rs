@@ -66,9 +66,20 @@ pub(crate) fn stats() -> bool {
     }
 }
 
+/// `VICTORY_CARD_INPUTS_ALL=1` (off by default; trial): every range a shader
+/// of another list wrote in this frame or the last is kept from refreshes as
+/// RT inputs are, in copies in the card's memory only (their CPU side tells
+/// the dwords the CPU rewrote since, which are still taken). With
+/// `VICTORY_HWRT_CARD_INPUTS_STATS` (switch off) ~20 MB a frame of refreshes
+/// went over such ranges with title memory unchanged (city save, RT on,
+/// VICTORY_WC_NO_BACK, 2026-12-03).
+pub(crate) fn all() -> bool {
+    crate::asked_for!("VICTORY_CARD_INPUTS_ALL")
+}
+
 /// Whether shader writes and RT inputs are noted at all.
 pub(crate) fn tracking() -> bool {
-    on() || stats()
+    on() || all() || stats()
 }
 
 /// The frame marks are made in.
