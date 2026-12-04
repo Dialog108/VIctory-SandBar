@@ -121,6 +121,10 @@ const SETTINGS: &[(&str, &str)] = &[
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
     ("VICTORY_BVH_MISS", "1"),
+    // Hardware RT decodes the inputs the CPU read out of title memory (quant24 vertices, meshlet
+    // indices, unaligned transforms) on the card, from what this frame's shaders wrote: no smear
+    // in reflections (RTX 3080, Jason's house, Series X 1440, 2026-12-04). Read only with RT on.
+    ("VICTORY_HWRT_CARD_DECODE", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("VICTORY_NAN_SCRUB", "1"),

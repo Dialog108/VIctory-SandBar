@@ -1113,7 +1113,7 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
 }
 "#;
 
-/// `VICTORY_HWRT_CARD_DECODE=1` (off by default; being tried): the inputs
+/// `VICTORY_HWRT_CARD_DECODE=1` (off by default here; `victory play` sets it): the inputs
 /// the CPU decoded out of title memory as a build was recorded are decoded
 /// on the card instead, from the copy the build reads, when the build runs:
 /// quant24 vertices (`quant24`) and meshlet indices (`meshlet`) by the passes
