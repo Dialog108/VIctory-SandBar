@@ -352,6 +352,96 @@ fn leave_out_cpu(kind: u8) -> bool {
 /// vertices, meshlet indices, transforms read by the CPU.
 static CPU_INPUTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// `VICTORY_HWRT_TX_MISSING_OUT` (on unless `0`): a geometry whose title
+/// transform has no copy on the card, or one not 16-byte aligned there that
+/// the CPU cannot read, is given inactive in its place; before (`=0`) it was
+/// built with no transform, the identity, so it stood at the origin of its
+/// BLAS instead of where the title put it. Counted ([`EVENTS`]).
+fn tx_missing_out() -> bool {
+    let out = crate::toggled!("VICTORY_HWRT_TX_MISSING_OUT");
+    if out {
+        TX_MISSING.fetch_add(1, Ordering::Relaxed);
+    }
+    out
+}
+
+/// Since the start: geometries left out by [`tx_missing_out`].
+static TX_MISSING: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_HWRT_NO_DEFER=1` (diagnostic, off by default): every BLAS
+/// request is built in the frame it comes in, past the per-frame budget
+/// (#3706), so no instance is masked while its build waits and no deferred
+/// build takes a transform copied a frame or more before. Big streaming
+/// bursts then go in one frame (hitches, and the TDR risk the budget was
+/// made for).
+fn no_defer() -> bool {
+    crate::asked_for!("VICTORY_HWRT_NO_DEFER")
+}
+
+/// `VICTORY_HWRT_NO_EVICT=1` (diagnostic, off by default): no BLAS is
+/// evicted past the BLAS memory budget (#3706); they go only when the title
+/// frees their memory. An evicted one is masked until an instance names it
+/// and its build comes round again.
+fn no_evict() -> bool {
+    crate::asked_for!("VICTORY_HWRT_NO_EVICT")
+}
+
+/// `VICTORY_HWRT_EVENTS=1` (diagnostic, off by default): a log line for every
+/// frame with what changed what RT sees since the last: TLAS lookups that
+/// found no host TLAS (an empty one taken: every ray misses), TLAS builds,
+/// TLAS and BLAS made in a new buffer, BLAS builds and refits, BLAS requests
+/// deferred, evicted, removed with the title's memory, built again after
+/// eviction, geometries given inactive and those for a missing transform.
+/// A spike once a second beside a picture that changes once a second names
+/// its cause.
+fn events_on() -> bool {
+    crate::asked_for!("VICTORY_HWRT_EVENTS")
+}
+
+/// For [`events_on`]: TLAS made in a new buffer, BLAS made in a new buffer.
+static EVENTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`events_on`]: at the first call of a new frame, the line of the last.
+fn events_tick() {
+    if !events_on() {
+        return;
+    }
+    const N: usize = 12;
+    static LAST: Mutex<(u64, [u64; N], Option<std::time::Instant>)> = Mutex::new((u64::MAX, [0; N], None));
+    let frame = crate::frame::current();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == frame {
+        return;
+    }
+    let s = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let deferred = BUDGET[0].load(Ordering::Relaxed) + BUDGET[1].load(Ordering::Relaxed) + BUDGET[2].load(Ordering::Relaxed);
+    let now: [u64; N] = [
+        s(7),
+        s(2),
+        EVENTS[0].load(Ordering::Relaxed),
+        EVENTS[1].load(Ordering::Relaxed),
+        s(0) + s(10),
+        s(1),
+        deferred,
+        LRU[0].load(Ordering::Relaxed),
+        s(5),
+        LRU[2].load(Ordering::Relaxed),
+        SANITY[2].load(Ordering::Relaxed),
+        TX_MISSING.load(Ordering::Relaxed),
+    ];
+    let started = *last.2.get_or_insert_with(std::time::Instant::now);
+    if last.0 != u64::MAX {
+        let d: [u64; N] = std::array::from_fn(|i| now[i].saturating_sub(last.1[i]));
+        tracing::info!(
+            frame = last.0,
+            ms = started.elapsed().as_millis() as u64,
+            "hardware RT events (VICTORY_HWRT_EVENTS): TLAS misses {}, TLAS builds {}, TLAS new buffers {}, BLAS new              buffers {}, BLAS builds {}, refits {}, deferred {}, evicted {}, freed with title memory {}, rebuilt after              eviction {}, geometries inactive {}, transform missing {}",
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
+        );
+    }
+    *last = (frame, now, last.2);
+}
+
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
 /// owned geometry descriptions.
 ///
@@ -2948,6 +3038,9 @@ impl HwRtManager {
     /// ([`BlasMemory`]); named again, they are built again (`blas_work`).
     /// Never one waiting, nor one without a request to build it from.
     fn evict_over_budget(&self, frame: u64, waiting: &std::collections::HashSet<u64>) {
+        if no_evict() {
+            return;
+        }
         let budget = self.blas_budget_now(frame);
         let live: Vec<LiveBlas> = {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
@@ -3299,6 +3392,7 @@ impl HwRtManager {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
             map.insert(console_va, entry.clone());
         }
+        EVENTS[usize::from(kind == AsKind::Blas)].fetch_add(1, Ordering::Relaxed);
         if kind == AsKind::Blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
         } else {
@@ -3998,7 +4092,10 @@ impl HwRtManager {
                 self.evict_over_budget(frame, &held);
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
-            for (key, b, job) in waiting.take(budget) {
+            // With `VICTORY_HWRT_NO_DEFER` all of it, past the budget.
+            let mut open = Budget::new(Caps { builds: u32::MAX, bytes: u64::MAX, refits: u32::MAX });
+            let taking = if no_defer() { &mut open } else { &mut *budget };
+            for (key, b, job) in waiting.take(taking) {
                 moved = true;
                 taken.insert(key, go.len());
                 let bytes = input_bytes(&b);
@@ -4030,7 +4127,7 @@ impl HwRtManager {
                     waiting.remove(key);
                     moved = true;
                 }
-                if !b.postbuild.is_empty() {
+                if !b.postbuild.is_empty() || no_defer() {
                     budget.force(job, bytes);
                     BUDGET[5].fetch_add(1, Ordering::Relaxed);
                     go.push((b, job, bytes));
@@ -4625,9 +4722,13 @@ impl HwRtManager {
                     stage.extend_from_slice(slice);
                     staged |= 4;
                     tx_off
+                } else if tx_missing_out() {
+                    return None;
                 } else {
                     0
                 }
+            } else if tx_missing_out() {
+                return None;
             } else {
                 0
             }
@@ -5434,6 +5535,7 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// bound a pipeline of its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
     let Some(mgr) = manager() else { return false };
+    events_tick();
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
     // In the trail a device loss prints (`crate::host::log_removal_context`):
