@@ -102,6 +102,20 @@ pub fn requested() -> bool {
     })
 }
 
+/// `VICTORY_HWRT_FREEZE=1` (diagnostic, off by default): a BLAS built once
+/// is never built or updated again, so skinned and animated meshes keep the
+/// pose of their first build. Tells a flicker from per-frame BLAS inputs
+/// (vertex buffers read mid-write or from the wrong half) apart from one
+/// elsewhere: with this on, such a flicker is gone and animated meshes stand
+/// still in reflections and shadows. Requests left out: [`FROZEN`], in the
+/// five-second line.
+fn freeze_on() -> bool {
+    crate::asked_for!("VICTORY_HWRT_FREEZE")
+}
+
+/// BLAS requests [`freeze_on`] left out.
+static FROZEN: AtomicU64 = AtomicU64::new(0);
+
 /// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are made
 /// (`VICTORY_HW_RT_REFIT=1`; off by default: an update request is built
 /// whole, as with `=0` before).
@@ -2506,6 +2520,9 @@ pub(crate) fn report_line(frames: f64) {
         "ray queries: lifted shaders {whole}, partly {partly}, fell back {none} (software); per frame \
          {dw:.1} dispatches all lifted, {dp:.1} partly, {dn:.1} none"
     );
+    if freeze_on() {
+        tracing::info!(left_out = FROZEN.load(Ordering::Relaxed), "VICTORY_HWRT_FREEZE: BLAS requests left out so far (each BLAS keeps its first build)");
+    }
     let Some(mgr) = manager() else {
         tracing::info!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
@@ -4066,7 +4083,19 @@ impl HwRtManager {
     /// rest waits ([`Backlog`]), its instances masked in the TLAS meanwhile.
     /// A request with postbuild info is never deferred (the title reads it).
     /// Given in chunks, each behind a DRED marker naming its counts.
-    fn blas_work(&self, list: &HostList, bound: &mut bool, new: Vec<OwnedBuild>) {
+    fn blas_work(&self, list: &HostList, bound: &mut bool, mut new: Vec<OwnedBuild>) {
+        if freeze_on() {
+            // Every BLAS built once keeps its first build: a request into one
+            // already there (an update or a build again) is left out.
+            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+            let before = new.len();
+            new.retain(|b| {
+                b.is_rehydrate
+                    || !b.postbuild.is_empty()
+                    || !map.get(&b.dest_va).is_some_and(|e| e.kind == AsKind::Blas)
+            });
+            FROZEN.fetch_add((before - new.len()) as u64, Ordering::Relaxed);
+        }
         let mut go: Vec<(OwnedBuild, BlasJob, u64)> = Vec::new();
         let frame = crate::frame::current();
         let moved = {
