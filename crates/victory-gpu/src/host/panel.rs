@@ -46,13 +46,13 @@ const GRAPH_COLOURS: [Rgb; GRAPHS] = [theme::CYAN, theme::PINK, theme::AMBER, th
 /// Every frame's time is kept for the last [`FRAMES`] frames (about 25 s at 24 fps): the
 /// 1% low and the hitches are told of them. A hidden panel keeps none.
 const FRAMES: usize = 600;
-/// The frame-time graph above the others: the last [`FRAME_GRAPH`] frames, one bar each (the
-/// longest of those under a column, so no stutter falls between two), 0 to
-/// [`FRAME_GRAPH_MS`] high, a dotted line at [`FRAME_TARGET_MS`] (30 fps).
+/// The frame-time graph above the others: the last frames, one bar each with a gap between
+/// (as many as fit, [`FRAME_GRAPH`] at most), 0 to [`FRAME_GRAPH_MS`] high (a bar 6% high at
+/// least), a line at [`FRAME_TARGET_MS`] (30 fps, half the height).
 const FRAME_GRAPH: usize = 240;
-const FRAME_GRAPH_MS: f32 = 100.0;
+const FRAME_GRAPH_MS: f32 = 2e3 / 30.0;
 const FRAME_TARGET_MS: f32 = 1e3 / 30.0;
-const FRAME_GRAPH_NAME: &str = "FRAME MS/100";
+const FRAME_GRAPH_NAME: &str = "FRAME MS";
 /// A frame this long or longer is a hitch.
 const HITCH_MS: f32 = 80.0;
 
@@ -656,21 +656,20 @@ fn render_stats(rows: &[StatRow], graphs: Option<&[Vec<f32>]>, frame_ms: &[f32],
         if let Some(top) = places.frame {
             let high = m.frame_graph;
             c.fill_rect(x0, top, x1, top + high, theme::GRAPH_BG);
-            let kept = frame_ms.len().min(FRAME_GRAPH);
+            // One bar a frame, the newest on the right, a gap between bars (as the
+            // VIctory-xmem fork's HUD draws it): as many frames as there are bars.
+            let wide = s(2, layout_scale(pct)).max(1);
+            let pitch = wide + (wide / 2).max(1);
+            let bars = (across / pitch) as usize;
+            let kept = frame_ms.len().min(FRAME_GRAPH).min(bars);
             let recent = &frame_ms[frame_ms.len() - kept..];
-            for dx in 0..across {
-                // The frames under this column, counted back from the newest: the longest of them.
-                let near = ((across - 1 - dx) as usize * FRAME_GRAPH) / across as usize;
-                let far = (((across - dx) as usize * FRAME_GRAPH) / across as usize).max(near + 1);
-                let Some(ms) = (near..far).filter_map(|back| recent.len().checked_sub(1 + back).map(|k| recent[k])).reduce(f32::max) else { continue };
-                let bar = ((ms / FRAME_GRAPH_MS).clamp(0.0, 1.0) * high as f32).round().max(1.0) as u32;
-                c.fill_rect(x0 + dx, top + high - bar, x0 + dx + 1, top + high, frame_colour(ms));
-            }
-            // 30 fps, dotted over the bars.
+            // 30 fps at half the height, under the bars.
             let at = top + high - ((FRAME_TARGET_MS / FRAME_GRAPH_MS) * high as f32).round() as u32;
-            let dot = s(2, layout_scale(pct)).max(1);
-            for x in (x0..x1).step_by(2 * dot as usize) {
-                c.fill_rect(x, at, (x + dot).min(x1), at + line, theme::LABEL);
+            c.fill_rect(x0, at, x1, at + line, theme::DIVIDER);
+            for (back, &ms) in recent.iter().rev().enumerate() {
+                let bx = x1 - back as u32 * pitch - wide;
+                let bar = ((ms / FRAME_GRAPH_MS).clamp(0.06, 1.0) * high as f32).round().max(1.0) as u32;
+                c.fill_rect(bx, top + high - bar, bx + wide, top + high, frame_colour(ms));
             }
             graph_name(&mut c, (x0, x1), top, high, FRAME_GRAPH_NAME, pct);
         }
@@ -1739,9 +1738,8 @@ mod tests {
         }
     }
 
-    /// The frame-time graph: a bar a frame, the newest on the right, as high as its time of
-    /// 100 ms and coloured by it; a long frame is not lost between two columns; no frames
-    /// yet, its background.
+    /// The frame-time graph: a bar a frame with gaps between, the newest on the right, as
+    /// high as its time of 66.7 ms and coloured by it; no frames yet, its background.
     #[test]
     fn frame_times_are_bars_above_the_graphs() {
         for pct in SCALES {
@@ -1754,20 +1752,22 @@ mod tests {
             let (empty, _) = render_stats(&[], Some(&[]), &[], pct).expect("a picture");
             assert_eq!(empty.pixel(right, bottom), theme::GRAPH_BG);
             // Many frames of 20 ms, then one of 150 (a stutter, above the scale), then the
-            // newest of 60.
+            // newest of 40.
             let mut frames = vec![20.0; FRAME_GRAPH * 2];
-            frames.extend([150.0, 60.0]);
+            frames.extend([150.0, 40.0]);
             let (canvas, _) = render_stats(&[], Some(&[]), &frames, pct).expect("a picture");
-            // The newest, 60 of 100 ms: coral, its top under the graph's top.
-            assert_eq!(canvas.pixel(right, bottom), theme::CORAL);
+            // The newest, 40 of 66.7 ms: amber, at the right edge, its top under the graph's top.
+            assert_eq!(canvas.pixel(right, bottom), theme::AMBER);
             assert_eq!(canvas.pixel(right, top + m.frame_graph / 4), theme::GRAPH_BG);
-            // The stutter, one frame back, reaches the top a few columns from the right,
-            // whatever the scale (more columns than frames, or fewer).
-            assert!((right - 8..=right).any(|x| canvas.pixel(x, top) == theme::CORAL), "the stutter was lost at {pct}%");
-            // Frames within 30 fps are mint, low in the graph, as far as its left edge.
-            assert_eq!(canvas.pixel(right - (right - left) / 2, bottom), theme::MINT);
-            assert_eq!(canvas.pixel(left, bottom), theme::MINT);
-            assert_eq!(canvas.pixel(right - (right - left) / 2, top + m.frame_graph / 2), theme::GRAPH_BG);
+            // The stutter, one bar back, reaches the top: coral.
+            assert!((right - 12..=right).any(|x| canvas.pixel(x, top) == theme::CORAL), "the stutter was lost at {pct}%");
+            // Frames within 30 fps are mint, low in the graph, with gaps between the bars,
+            // as far as the graph's left edge.
+            let row = |y: u32, a: u32| (a..a + 6).map(|x| canvas.pixel(x, y)).collect::<Vec<_>>();
+            let middle = row(bottom, right - (right - left) / 2);
+            assert!(middle.contains(&theme::MINT) && middle.contains(&theme::GRAPH_BG), "bars with gaps at {pct}%");
+            assert!((left..left + 16).any(|x| canvas.pixel(x, bottom) == theme::MINT), "the oldest bar near the left edge at {pct}%");
+            assert!(!row(top + m.frame_graph / 4, right - (right - left) / 2).contains(&theme::MINT));
         }
     }
 
