@@ -50,6 +50,8 @@
 //! the card, and never sees what they wrote into a copy in the card's memory
 //! (`VICTORY_WC_NO_BACK`). `VICTORY_HWRT_NO_CPU_INPUTS` (diagnostic) leaves
 //! such geometries out, to tell by eye whether RT's flicker comes from there.
+//! `VICTORY_HWRT_CARD_DECODE` ([`card_decode`]) decodes them on the card
+//! from the copy the build reads, as the build runs.
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`victory-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
@@ -996,6 +998,122 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
     g_dst.Store3(v * 12, p);
 }
 "#;
+
+/// `VICTORY_HWRT_CARD_DECODE=1` (off by default; being tried): the inputs
+/// the CPU decoded out of title memory as a build was recorded are decoded
+/// on the card instead, from the copy the build reads, when the build runs:
+/// quant24 vertices (`quant24`) and meshlet indices (`meshlet`) by the passes
+/// below, a transform not 16-byte aligned in its copy by `copy_vb` (four
+/// float3, with its rule). They then see what this frame's shaders wrote
+/// there (skinning, vertex animation) and what refreshes sent, as `copy_vb`
+/// and `clamp_ib` do, behind a UAV barrier at the start of the batch (as
+/// `VICTORY_HWRT_PRE_BARRIER`, which this takes with it). Where the source
+/// has no copy, its copy is not 4-byte aligned or the pass is missing, the
+/// CPU decodes as before. The CPU still reads the meshlet buffer's header
+/// and meshlet records (counts and offsets, to size the pass) and, with
+/// `VICTORY_HWRT_MESHLET_CHECK`, stamps the buffer up to its vertex indices
+/// (a refit's topology). A deferred build's transform (`VICTORY_HWRT_TX_COPY`)
+/// stays the copy taken when the title recorded it.
+fn card_decode() -> bool {
+    crate::asked_for!("VICTORY_HWRT_CARD_DECODE")
+}
+
+/// [`card_decode`]'s passes: quant24 positions to float3 with
+/// [`sane_position`]'s rule (and NaN for a header not finite, which the CPU
+/// gave inactive), and meshlet indices to 32-bit ones with
+/// [`sane_triangle`]'s rule (and `0,0,0` for a triangle naming a meshlet or a
+/// vertex index out of range), as [`decode_title_quant24_vb`] and
+/// [`decode_title_meshlet_ib`] do. Every read lies inside the range the CPU
+/// sized from the counts and refreshed: the source view is 16-byte aligned,
+/// `src_bias` bytes in.
+const DECODE_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0)"
+
+cbuffer Params : register(b0) {
+    uint count;       // vertices (quant24) or triangles (meshlet)
+    uint limit;       // quant24: source stride in bytes; meshlet: vertex count
+    uint src_bias;    // quant24: the header (32 bytes before the vertices); meshlet: the buffer
+    uint flip;        // meshlet: 1 to flip the winding
+    uint meshlets;    // meshlet: meshlet records
+    uint packed_off;  // meshlet: packed triangles, from the buffer
+    uint vi_off;      // meshlet: vertex indices, from the buffer
+    uint vi_count;    // meshlet: vertex indices that may be read
+};
+ByteAddressBuffer g_src : register(t0);
+RWByteAddressBuffer g_dst : register(u0);
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void quant24(uint3 tid : SV_DispatchThreadID) {
+    uint v = tid.x;
+    if (v >= count) {
+        return;
+    }
+    uint3 bias_bits = g_src.Load3(src_bias);
+    uint swizzle = g_src.Load(src_bias + 12);
+    uint3 scale_bits = g_src.Load3(src_bias + 16);
+    uint2 w = g_src.Load2(src_bias + 32 + v * limit);
+    uint q0 = w.x >> 8;
+    uint q1 = ((w.y & 0xFFFFu) << 8) | (w.x & 0xFFu);
+    uint q2 = w.y >> 16;
+    float3 bias = asfloat(bias_bits);
+    float3 scale = asfloat(scale_bits);
+    float a = mad(scale.x, (float)q0, bias.x);
+    float b = mad(scale.y, (float)q1, bias.y);
+    float c = mad(scale.z, (float)q2, bias.z);
+    float3 p = swizzle == 0 ? float3(c, b, a) : (swizzle == 1 ? float3(b, c, a) : float3(a, b, c));
+    uint3 bits = asuint(p);
+    uint3 m = bits & 0x7FFFFFFFu;
+    uint3 hb = bias_bits & 0x7FFFFFFFu;
+    uint3 hs = scale_bits & 0x7FFFFFFFu;
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u
+        || hb.x >= 0x7F800000u || hb.y >= 0x7F800000u || hb.z >= 0x7F800000u
+        || hs.x >= 0x7F800000u || hs.y >= 0x7F800000u || hs.z >= 0x7F800000u) {
+        bits = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    g_dst.Store3(v * 12, bits);
+}
+
+uint u16_at(uint at) {
+    uint w = g_src.Load(at & ~3u);
+    return (at & 2u) != 0 ? (w >> 16) : (w & 0xFFFFu);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void meshlet(uint3 tid : SV_DispatchThreadID) {
+    uint t = tid.x;
+    if (t >= count) {
+        return;
+    }
+    uint packed = g_src.Load(src_bias + packed_off + t * 4);
+    uint i0 = packed & 0x7Fu;
+    uint i1 = (packed >> 7) & 0x7Fu;
+    uint i2 = (packed >> 14) & 0x7Fu;
+    uint id = (packed >> 21) & 0x7FFu;
+    uint3 tri = uint3(0, 0, 0);
+    if (id < meshlets) {
+        uint2 m = g_src.Load2(src_bias + 12 + id * 16);
+        uint base_vi = ((m.x << 2) & 0x10000u) | (m.y & 0xFFFFu);
+        if (base_vi + max(i0, max(i1, i2)) < vi_count) {
+            uint at = src_bias + vi_off;
+            tri = uint3(u16_at(at + (base_vi + i0) * 2), u16_at(at + (base_vi + i1) * 2), u16_at(at + (base_vi + i2) * 2));
+            if (flip != 0) {
+                tri = tri.zyx;
+            }
+            if (tri.x >= limit || tri.y >= limit || tri.z >= limit) {
+                tri = uint3(0, 0, 0);
+            }
+        }
+    }
+    g_dst.Store3(t * 12, tri);
+}
+"#;
+
+/// Since the start ([`card_decode`]): quant24 vertex buffers and meshlet
+/// index buffers decoded on the card, transforms copied there; quant24 and
+/// meshlet buffers the CPU decoded all the same (no copy, or not aligned).
+static CARD_DECODED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The most threads one of the sanitising copies is given (one dimension of
 /// 64-thread groups).
@@ -2174,6 +2292,9 @@ struct HwRtManager {
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
     copy_vb_pso: ID3D12PipelineState,
+    /// `DECODE_HLSL` with [`card_decode`]: its root signature, `quant24`,
+    /// `meshlet` (`None` without the switch, or if they could not be made).
+    decode: Option<(ID3D12RootSignature, ID3D12PipelineState, ID3D12PipelineState)>,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a geometry that
     /// cannot be given is built from, inactive, in its place.
     inactive: ID3D12Resource,
@@ -2338,6 +2459,19 @@ pub(crate) fn report_line(frames: f64) {
             c(2),
         );
     }
+    if card_decode() {
+        let c = |i: usize| CARD_DECODED[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT inputs decoded on the card (VICTORY_HWRT_CARD_DECODE): quant24 {}, meshlet {}, transforms {}; \
+             decoded by the CPU all the same (no copy or not aligned): quant24 {}, meshlet {}; passes made {}",
+            c(0),
+            c(1),
+            c(2),
+            c(3),
+            c(4),
+            mgr.decode.is_some(),
+        );
+    }
     let (meshlets, meshlet_bytes) = {
         let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
         (cache.entries.len(), cache.bytes)
@@ -2488,6 +2622,41 @@ impl HwRtManager {
             let copy = pso(&copy_code)?;
             (root, clamp, copy)
         };
+        let decode = if card_decode() {
+            let made = (|| -> windows::core::Result<_> {
+                let q24_code = crate::host::compile(DECODE_HLSL, s!("quant24"), s!("cs_5_1"))?;
+                let mib_code = crate::host::compile(DECODE_HLSL, s!("meshlet"), s!("cs_5_1"))?;
+                // SAFETY: compiled shaders carrying the same root signature.
+                unsafe {
+                    let root: ID3D12RootSignature = device.CreateRootSignature(0, &q24_code)?;
+                    let pso = |code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+                        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: D3D12_SHADER_BYTECODE {
+                                pShaderBytecode: code.as_ptr().cast(),
+                                BytecodeLength: code.len(),
+                            },
+                            ..Default::default()
+                        })
+                    };
+                    let q24 = pso(&q24_code)?;
+                    let mib = pso(&mib_code)?;
+                    Ok((root, q24, mib))
+                }
+            })();
+            match made {
+                Ok(made) => {
+                    tracing::info!("VICTORY_HWRT_CARD_DECODE=1: quant24 vertices, meshlet indices and unaligned transforms decoded on the card");
+                    Some(made)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "VICTORY_HWRT_CARD_DECODE=1: the decode passes could not be made; the CPU decodes as before");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let inactive = {
             let mut res: Option<ID3D12Resource> = None;
             // SAFETY: plain upload buffer creation, filled once through a map.
@@ -2590,6 +2759,7 @@ impl HwRtManager {
             sanitize_root,
             clamp_ib_pso,
             copy_vb_pso,
+            decode,
             inactive,
             leases: Mutex::new(LeasePool::new()),
             empty_tlas,
@@ -2876,6 +3046,141 @@ impl HwRtManager {
             list4.SetComputeRootUnorderedAccessView(2, dst);
             list4.Dispatch(count.div_ceil(64), 1, 1);
         }
+    }
+
+    /// One of `DECODE_HLSL`'s passes ([`card_decode`]): `count` threads from
+    /// `src` (a 4-byte aligned card address) to `dst` (16-byte aligned);
+    /// `rest` the constants after `count` but `src_bias`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode(
+        &self,
+        list: &HostList,
+        list4: &ID3D12GraphicsCommandList4,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        (src_buffer, src): (&ID3D12Resource, u64),
+        dst: u64,
+        count: u32,
+        rest: [u32; 6],
+    ) {
+        let params: [u32; 8] = [count, rest[0], (src & 15) as u32, rest[1], rest[2], rest[3], rest[4], rest[5]];
+        // A root view of the source: promoted to a read state, as the
+        // sanitising copies' ([`Self::sanitize`]).
+        list.read_by_us(src_buffer);
+        // SAFETY: open list; the source is a shadow kept on the list, the
+        // destination a lease it holds; the title's binding is set again
+        // after it (`bound`).
+        unsafe {
+            list4.SetComputeRootSignature(root);
+            list4.SetPipelineState(pso);
+            list4.SetComputeRoot32BitConstants(0, 8, params.as_ptr().cast(), 0);
+            list4.SetComputeRootShaderResourceView(1, src & !15);
+            list4.SetComputeRootUnorderedAccessView(2, dst);
+            list4.Dispatch(count.div_ceil(64), 1, 1);
+        }
+    }
+
+    /// [`card_decode`]: the title's quant24 vertex buffer at `vb_va`
+    /// ([`decode_title_quant24_vb`]) decoded on the card from its copy into a
+    /// piece of `work` (float3, stride 12): its address, `None` where the CPU
+    /// decodes it.
+    #[allow(clippy::too_many_arguments)]
+    fn quant24_on_card(
+        &self,
+        list: &HostList,
+        list4: &ID3D12GraphicsCommandList4,
+        vb_va: u64,
+        vcount: u32,
+        stride: u64,
+        work: &mut Work,
+    ) -> Option<u64> {
+        let (root, pso, _) = self.decode.as_ref()?;
+        let stride = (stride & 0x7FFF).max(8);
+        if vb_va < 0x20 || vcount == 0 || vcount > SANITIZE_MOST || !stride.is_multiple_of(4) {
+            CARD_DECODED[3].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let at = vb_va - 0x20;
+        let bytes = u64::from(vcount - 1).checked_mul(stride)?.checked_add(0x28)?;
+        let found = crate::shadow::find(at, bytes).map(|sh| (sh.gpu(at), sh));
+        let Some((src, sh)) = found.filter(|(src, _)| *src != 0 && src.is_multiple_of(4) && (src & 15) + bytes <= u64::from(u32::MAX)) else {
+            CARD_DECODED[3].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        sh.refresh_rt(list, at, bytes);
+        list.keep(&sh.buffer);
+        let dst = self.work(list, work, u64::from(vcount) * 12)?;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("hardware RT: quant24 decode on the card, {vcount} vertices"));
+        self.decode(list, list4, root, pso, (&sh.buffer, src), dst, vcount, [stride as u32, 0, 0, 0, 0, 0]);
+        CARD_DECODED[0].fetch_add(1, Ordering::Relaxed);
+        Some(dst)
+    }
+
+    /// [`card_decode`]: the title's meshlet index buffer at `ib_va`
+    /// ([`decode_title_meshlet_ib`]) decoded on the card from its copy into a
+    /// piece of `work` (32-bit indices): its address, the indices, and the
+    /// stamp of its bytes up to the vertex indices with [`meshlet_check`] (0
+    /// without); `None` where the CPU decodes it. The CPU reads the header
+    /// and the meshlet records, to size what the pass may read.
+    #[allow(clippy::too_many_arguments)]
+    fn meshlet_on_card(
+        &self,
+        list: &HostList,
+        list4: &ID3D12GraphicsCommandList4,
+        ib_va: u64,
+        icount: u32,
+        vertex_count: u32,
+        flip_winding: bool,
+        work: &mut Work,
+    ) -> Option<(u64, u32, u64)> {
+        let (root, _, pso) = self.decode.as_ref()?;
+        let fallback = || {
+            CARD_DECODED[4].fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        if vertex_count == 0 {
+            return fallback();
+        }
+        let Some(l) = meshlet_layout(ib_va, icount) else { return fallback() };
+        if l.tris > SANITIZE_MOST {
+            return fallback();
+        }
+        // The vertex indices a triangle can name: up to the highest base of
+        // a meshlet and 127 past it.
+        let mut top = 0u64;
+        for m in 0..u64::from(l.num_meshlets) {
+            // SAFETY: the meshlet records lie in `[12, packed_tris_off)`,
+            // readable (`meshlet_layout`).
+            let (m0, m1) = unsafe {
+                let mp = (l.ib + 12 + m * 16) as *const u32;
+                (mp.read_unaligned(), mp.add(1).read_unaligned())
+            };
+            top = top.max(u64::from(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF)) + 0x80);
+        }
+        let vi_count = top.min(l.max_vi_u16s);
+        let bytes = l.vertex_indices_off + vi_count * 2;
+        let found = crate::shadow::find(l.ib, bytes).map(|sh| (sh.gpu(l.ib), sh));
+        let Some((src, sh)) = found.filter(|(src, _)| *src != 0 && src.is_multiple_of(4) && (src & 15) + bytes <= u64::from(u32::MAX)) else {
+            return fallback();
+        };
+        sh.refresh_rt(list, l.ib, bytes);
+        list.keep(&sh.buffer);
+        let content = if meshlet_check() { meshlet_stamp(l.ib, l.vertex_indices_off).unwrap_or(0) } else { 0 };
+        let dst = self.work(list, work, u64::from(l.tris) * 12)?;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("hardware RT: meshlet decode on the card, {} triangles", l.tris));
+        let rest = [
+            vertex_count,
+            u32::from(flip_winding),
+            l.num_meshlets,
+            l.packed_tris_off as u32,
+            l.vertex_indices_off as u32,
+            vi_count as u32,
+        ];
+        self.decode(list, list4, root, pso, (&sh.buffer, src), dst, l.tris, rest);
+        CARD_DECODED[1].fetch_add(1, Ordering::Relaxed);
+        Some((dst, l.tris * 3, content))
     }
 
     /// A geometry that cannot be given, inactive in its place (NaN vertices
@@ -3822,7 +4127,9 @@ impl HwRtManager {
         // not only before the builds (`flush_blas_waves`). The title's
         // barrier names the build stage, which does not order our compute
         // passes, so they could read the copy before this frame's writes.
-        if crate::asked_for!("VICTORY_HWRT_PRE_BARRIER") {
+        // `VICTORY_HWRT_CARD_DECODE=1` takes it with it: its passes read
+        // what this frame's shaders wrote.
+        if crate::asked_for!("VICTORY_HWRT_PRE_BARRIER") || card_decode() {
             let uav_barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
             // SAFETY: open list.
             unsafe { list4.ResourceBarrier(&[uav_barrier]) };
@@ -3996,7 +4303,15 @@ impl HwRtManager {
         // or the title's buffer on the card.
         // The host copy the vertices are read from by address, if any.
         let mut vb_buffer: Option<ID3D12Resource> = None;
-        let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
+        // Decoded on the card from the copy ([`card_decode`]): sane already,
+        // and as fixed in count as one decoded into `stage`.
+        let q24_card = (vertex_format == TITLE_QUANT24_VFMT && card_decode())
+            .then(|| self.quant24_on_card(list, list4, vertex_buffer, vertex_count, actual_stride, work))
+            .flatten();
+        let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if let Some(dst) = q24_card {
+            *bound = true;
+            (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12u64, true)
+        } else if vertex_format == TITLE_QUANT24_VFMT {
             if leave_out_cpu(CPU_Q24) {
                 return None;
             }
@@ -4069,7 +4384,15 @@ impl HwRtManager {
             (vfmt, host_vb, vstride, false)
         };
 
-        let (host_ib, icount, ifmt_eff, vcount_eff) = if index_format == TITLE_MESHLET_IFMT {
+        let mib_card = (index_format == TITLE_MESHLET_IFMT && index_buffer != 0 && index_count >= 3 && card_decode())
+            .then(|| self.meshlet_on_card(list, list4, index_buffer, index_count, vertex_count, flip_winding, work))
+            .flatten();
+        let (host_ib, icount, ifmt_eff, vcount_eff) = if let Some((dst, n, stamp)) = mib_card {
+            // Decoded on the card from the copy ([`card_decode`]).
+            content = stamp;
+            *bound = true;
+            (dst, n, DXGI_FORMAT_R32_UINT, vertex_count)
+        } else if index_format == TITLE_MESHLET_IFMT {
             if index_buffer == 0 || index_count < 3 || leave_out_cpu(CPU_MIB) {
                 return None;
             }
@@ -4270,6 +4593,18 @@ impl HwRtManager {
                     // Read by the build where it is.
                     list.read_by_us(&sh.buffer);
                     tx
+                } else if card_decode()
+                    && tx.is_multiple_of(4)
+                    && let Some(dst) = self.work(list, work, 48)
+                {
+                    // Copied on the card from the copy ([`card_decode`]):
+                    // four float3 by `copy_vb`, 16-byte aligned.
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| "hardware RT: transform copy on the card".to_string());
+                    self.sanitize(list, list4, &self.copy_vb_pso, (&sh.buffer, tx), dst, 4, 12, 3);
+                    *bound = true;
+                    CARD_DECODED[2].fetch_add(1, Ordering::Relaxed);
+                    dst
                 } else if leave_out_cpu(CPU_TX) {
                     return None;
                 } else if title_readable(transform3x4, 48) {
@@ -5368,6 +5703,22 @@ mod tests {
         let ib = [0u32, 1, 2, 7, 1, 2, 3, 4, 5];
         let out: Vec<[u32; 3]> = ib.chunks(3).map(|t| sane_triangle([t[0], t[1], t[2]], 6)).collect();
         assert_eq!(out, [[0, 1, 2], [0, 0, 0], [3, 4, 5]]);
+    }
+
+    #[test]
+    fn the_card_decodes_follow_the_cpu_rules_and_compile() {
+        use super::DECODE_HLSL;
+        // quant24: the CPU's bit layout and swizzles, NaN past 1e10 or for a header not finite.
+        assert!(DECODE_HLSL.contains("uint q1 = ((w.y & 0xFFFFu) << 8) | (w.x & 0xFFu);"));
+        assert!(DECODE_HLSL.contains("swizzle == 0 ? float3(c, b, a) : (swizzle == 1 ? float3(b, c, a) : float3(a, b, c))"));
+        assert!(DECODE_HLSL.contains("0x501502F9u") && DECODE_HLSL.contains("0x7FC00000u"));
+        // meshlet: the CPU's base and range checks, `0,0,0` in place.
+        assert!(DECODE_HLSL.contains("uint base_vi = ((m.x << 2) & 0x10000u) | (m.y & 0xFFFFu);"));
+        assert!(DECODE_HLSL.contains("tri.x >= limit || tri.y >= limit || tri.z >= limit"));
+        for entry in [windows::core::s!("quant24"), windows::core::s!("meshlet")] {
+            let code = crate::host::compile(DECODE_HLSL, entry, windows::core::s!("cs_5_1"));
+            assert!(code.is_ok_and(|c| !c.is_empty()), "DECODE_HLSL compiles");
+        }
     }
 
     #[test]
