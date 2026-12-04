@@ -43,6 +43,13 @@
 //! while title memory still has that stamp, looked at once a frame
 //! ([`meshlet_still`]); the stamp is also part of a refit's topology, so a
 //! buffer written anew is built, not refitted from the old triangles.
+//!
+//! What the CPU reads of title memory as a BLAS build is recorded (quant24
+//! vertices, meshlet indices, transforms not 16-byte aligned on the card, a
+//! deferred build's transform) is read before this frame's shaders ran on
+//! the card, and never sees what they wrote into a copy in the card's memory
+//! (`VICTORY_WC_NO_BACK`). `VICTORY_HWRT_NO_CPU_INPUTS` (diagnostic) leaves
+//! such geometries out, to tell by eye whether RT's flicker comes from there.
 
 // The `XboxBvhBuilder` entry points take the title's pointers as the DLL's do
 // (`victory-hle`'s `xboxbvh` calls them from its exports), as `descriptor.rs`.
@@ -265,6 +272,73 @@ pub(crate) enum HwRtOp {
 fn tx_copy_on() -> bool {
     crate::toggled!("VICTORY_HWRT_TX_COPY")
 }
+
+/// Inputs of a BLAS build the CPU reads out of title memory as the build is
+/// recorded ([`no_cpu_inputs`]): quant24 vertices decoded, meshlet indices
+/// decoded (or found decoded), a transform copied (not 16-byte aligned on the
+/// card, or a deferred build's copy taken when the title recorded it).
+const CPU_Q24: u8 = 1;
+const CPU_MIB: u8 = 2;
+const CPU_TX: u8 = 4;
+
+/// `VICTORY_HWRT_NO_CPU_INPUTS` (diagnostic, off by default): geometries
+/// whose inputs come from a CPU read of title memory at the record are given
+/// inactive in their place (`GeometryIndex` kept), so that a run shows by eye
+/// whether RT's flicker comes from those reads. The CPU reads title memory
+/// before this frame's shaders (skinning, vertex animation) have run on the
+/// card, and with the copies in the card's memory and `VICTORY_WC_NO_BACK`
+/// what shaders write never comes back to title memory at all; in a copy in
+/// place (title memory is the card's) it reads what the card wrote a frame
+/// before, or while the card writes it. `1` or `all`: every kind; else a
+/// comma list of `q24` (quant24 vertices), `mib` (meshlet indices), `tx`
+/// (transforms). Objects of those kinds are then missing from RT (shadows,
+/// reflections); the rest stays.
+fn no_cpu_inputs() -> u8 {
+    static BITS: OnceLock<u8> = OnceLock::new();
+    *BITS.get_or_init(|| {
+        let bits = cpu_kinds(std::env::var("VICTORY_HWRT_NO_CPU_INPUTS").ok().as_deref());
+        if bits != 0 {
+            tracing::warn!(
+                q24 = bits & CPU_Q24 != 0,
+                mib = bits & CPU_MIB != 0,
+                tx = bits & CPU_TX != 0,
+                "VICTORY_HWRT_NO_CPU_INPUTS (diagnostic): BLAS geometries whose inputs the CPU reads out of title memory \
+                 are given inactive; those objects are missing from ray tracing"
+            );
+        }
+        bits
+    })
+}
+
+/// The kinds [`no_cpu_inputs`] names in `value`.
+fn cpu_kinds(value: Option<&str>) -> u8 {
+    let Some(value) = value.map(str::trim) else { return 0 };
+    if value == "1" || value.eq_ignore_ascii_case("all") {
+        return CPU_Q24 | CPU_MIB | CPU_TX;
+    }
+    value.split(',').fold(0, |bits, kind| {
+        bits | match kind.trim().to_ascii_lowercase().as_str() {
+            "q24" | "quant24" => CPU_Q24,
+            "mib" | "meshlet" => CPU_MIB,
+            "tx" | "transform" => CPU_TX,
+            _ => 0,
+        }
+    })
+}
+
+/// Whether a geometry with an input of `kind` read by the CPU is left out
+/// ([`no_cpu_inputs`]); counted if so.
+fn leave_out_cpu(kind: u8) -> bool {
+    let out = no_cpu_inputs() & kind != 0;
+    if out {
+        CPU_INPUTS[kind.trailing_zeros() as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    out
+}
+
+/// Since the start: geometries left out by [`no_cpu_inputs`] for quant24
+/// vertices, meshlet indices, transforms read by the CPU.
+static CPU_INPUTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
 /// owned geometry descriptions.
@@ -2254,6 +2328,16 @@ pub(crate) fn report_line(frames: f64) {
         z(5) >> 20,
         spare >> 20,
     );
+    if no_cpu_inputs() != 0 {
+        let c = |i: usize| CPU_INPUTS[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT inputs read by the CPU, geometries left out (VICTORY_HWRT_NO_CPU_INPUTS): quant24 {}, \
+             meshlet {}, transform {}",
+            c(0),
+            c(1),
+            c(2),
+        );
+    }
     let (meshlets, meshlet_bytes) = {
         let cache = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
         (cache.entries.len(), cache.bytes)
@@ -3913,6 +3997,9 @@ impl HwRtManager {
         // The host copy the vertices are read from by address, if any.
         let mut vb_buffer: Option<ID3D12Resource> = None;
         let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
+            if leave_out_cpu(CPU_Q24) {
+                return None;
+            }
             let Some((vb_off, bias, scale, swizzle, first_pos)) =
                 decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)
             else {
@@ -3983,7 +4070,7 @@ impl HwRtManager {
         };
 
         let (host_ib, icount, ifmt_eff, vcount_eff) = if index_format == TITLE_MESHLET_IFMT {
-            if index_buffer == 0 || index_count < 3 {
+            if index_buffer == 0 || index_count < 3 || leave_out_cpu(CPU_MIB) {
                 return None;
             }
             // Decoded on the CPU: triangles out of range are `0,0,0`
@@ -4165,6 +4252,9 @@ impl HwRtManager {
         // transform as it was then ([`tx_copy_on`]; the original VIctory-NVIDIA 6a5f7ee).
         let deferred_tx = (tx_copy_on() && crate::frame::current() != asked).then_some(tx_copy).flatten();
         let host_tx = if let Some(words) = deferred_tx {
+            if leave_out_cpu(CPU_TX) {
+                return None;
+            }
             let tx_off = align_stage(stage);
             for w in words {
                 stage.extend_from_slice(&w.to_le_bytes());
@@ -4180,6 +4270,8 @@ impl HwRtManager {
                     // Read by the build where it is.
                     list.read_by_us(&sh.buffer);
                     tx
+                } else if leave_out_cpu(CPU_TX) {
+                    return None;
                 } else if title_readable(transform3x4, 48) {
                     stale_read(crate::rtcard::stale::TX, transform3x4, 48);
                     let tx_off = align_stage(stage);
@@ -5276,6 +5368,18 @@ mod tests {
         let ib = [0u32, 1, 2, 7, 1, 2, 3, 4, 5];
         let out: Vec<[u32; 3]> = ib.chunks(3).map(|t| sane_triangle([t[0], t[1], t[2]], 6)).collect();
         assert_eq!(out, [[0, 1, 2], [0, 0, 0], [3, 4, 5]]);
+    }
+
+    #[test]
+    fn the_kinds_of_cpu_inputs_left_out_are_read_from_the_switch() {
+        use super::{CPU_MIB, CPU_Q24, CPU_TX, cpu_kinds};
+        assert_eq!(cpu_kinds(None), 0);
+        assert_eq!(cpu_kinds(Some("0")), 0);
+        assert_eq!(cpu_kinds(Some("1")), CPU_Q24 | CPU_MIB | CPU_TX);
+        assert_eq!(cpu_kinds(Some("All")), CPU_Q24 | CPU_MIB | CPU_TX);
+        assert_eq!(cpu_kinds(Some("tx")), CPU_TX);
+        assert_eq!(cpu_kinds(Some(" q24 , MIB")), CPU_Q24 | CPU_MIB);
+        assert_eq!(cpu_kinds(Some("nothing")), 0);
     }
 
     #[test]
