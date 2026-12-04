@@ -102,12 +102,22 @@ pub fn requested() -> bool {
     })
 }
 
-/// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled
-/// (on by default when `VICTORY_HW_RT=1`; set `VICTORY_HW_RT_REFIT=0` to
-/// force full BLAS rebuilds).
+/// Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are made
+/// (`VICTORY_HW_RT_REFIT=1`; off by default: an update request is built
+/// whole, as with `=0` before).
+///
+/// With refits, skinned characters kept their RT lighting and self-shadow
+/// from an older pose (shadows stuck to the arms), gone with `=0` (RTX
+/// 3080, Jason's house, Series X, 1440, `VICTORY_HWRT_CARD_DECODE=1`,
+/// 2026-12-04), with no frame rate seen lost: that session built 186,623
+/// update requests whole against 8,360 builds. A likely reason: DXR keeps
+/// the triangles a build found inactive (a NaN position, which `copy_vb`
+/// makes of a far or non-finite one, as in a skinned buffer not written
+/// yet) inactive through every update of it, and an update keeps the
+/// build's tree, so a mesh first built in another pose stays wrong.
 fn blas_refit_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REFIT").is_some_and(|v| v == "1"))
 }
 
 /// Queries the host D3D12 device's DXR raytracing tier.
