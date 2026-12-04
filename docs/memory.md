@@ -76,7 +76,16 @@ into parts with different memory kinds. Card pools split it the same way:
   into VRAM. **Its stores are the upload**: no copy, no write watch, no guard,
   no compare.
 - the **100 MiB back**, cached memory, stays in PC memory; its copy for the
-  GPU is in a second heap of card memory.
+  GPU is in a second heap of card memory. With
+  `VICTORY_POOL_BACK_IN_PLACE=1` (off by default) it is no copy: the back is
+  a heap of ours in PC memory cached for the CPU (custom heap, pool L0,
+  write-back), made right behind the front so that the driver maps it at the
+  back's address, with the title's pages mapped there left out as the
+  front's are. The 174 MiB buffer's tiles behind the card part are that
+  heap's, and the card reads and writes the title's bytes over the bus: no
+  refresh, compare or landing. (A heap opened on title memory with
+  `OpenExistingHeapFromAddress` cannot take tiles: it is cross-adapter, and
+  `UpdateTileMappings` onto it removes the device.)
 
 The driver gives each heap its address range when it is made, from the bottom
 up; the layer makes the heap and reserves the PC parts right before and behind
