@@ -193,6 +193,13 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ARENA_UPLOAD", "1"),
     // Cached GPU memory the title reads back written by the card in place:
     ("VICTORY_LAND_IN_PLACE", "2"),
+    // The 185 MiB reservation's cached 100 MiB back in a heap of the PC's
+    // memory at its own address, which the card reads in place: no copy on
+    // the card, no refresh, compare or landing (cardpool.rs). City save,
+    // RTX 3080, back to back (2026-12-04): RT off 20.8 -> 21.8 fps, copying
+    // back -2.5 ms, VRAM -161 MB; hardware RT on 19.0 -> 20.8 fps,
+    // preparing -6 ms, VRAM -264 MB; the picture as before.
+    ("VICTORY_POOL_BACK_IN_PLACE", "1"),
     // The title's 1277 MiB pool mirrored on the card: one sweep and upload a
     // submission, shader writes landed by a compare on the card
     // (arena/mirror.rs). Some faces still load gray with it.
@@ -2380,6 +2387,7 @@ VICTORY_MENU_ULTRA=1
                 ("VICTORY_CARD_FILLS", "1"),
                 ("VICTORY_ARENA_UPLOAD", "1"),
                 ("VICTORY_LAND_IN_PLACE", "2"),
+                ("VICTORY_POOL_BACK_IN_PLACE", "1"),
                 ("VICTORY_POOL_MIRROR_TEXTURES", "1"),
                 ("VICTORY_POOL_BACK", "0"),
                 ("VICTORY_POOL_COHERENT", "1"),

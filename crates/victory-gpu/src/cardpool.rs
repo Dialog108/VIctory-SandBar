@@ -1127,7 +1127,8 @@ pub(crate) fn the_front_heap() -> Option<ID3D12Heap> {
     POOL.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|p| p.front_heap.clone())
 }
 
-/// `VICTORY_POOL_BACK_IN_PLACE=1` (off by default): the card pools' back
+/// `VICTORY_POOL_BACK_IN_PLACE=1` (off by default; on in `victory play`'s
+/// memory model): the card pools' back
 /// (100 MiB of cached memory behind the card part, where the title keeps
 /// culling data, its constant ring and indirect arguments, and which its CPU
 /// reads, so it cannot go in the card's memory: 6-7 fps there) is no longer
